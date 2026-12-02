@@ -609,17 +609,34 @@ if vista == "Movimientos":
     subset_filter = (proyecto_sel != "Todos") or (perfil_sel != "Todos") \
         or (tipo_sel != "Todos")
 
-    # El saldo y el neto se calculan SIEMPRE en soles usando "Monto PEN"
-    # (los importes en dólares quedan solarizados con su tipo de cambio).
-    mezcla = not mono_moneda
-    val_col = "_neto_soles"
-    sim_saldo = "S/"
-    hay_usd = mezcla or (moneda_view == "USD")
-
     # Saldo corriente SOLO sobre lo mostrado: arranca desde la primera
     # transacción del filtro (incluida la fecha), sin arrastre ni saldo inicial.
     base = base.sort_values(["Fecha", "_RowNumber"], ascending=[True, True])
     df = base[(base["Fecha"].dt.date >= desde) & (base["Fecha"].dt.date <= hasta)].copy()
+
+    # Monedas realmente presentes en lo mostrado.
+    if "_moneda_code" in df.columns and len(df):
+        _mon_presentes = [c for c in df["_moneda_code"].dropna().unique()
+                          if str(c).strip()]
+    else:
+        _mon_presentes = []
+    una_sola_moneda = len(_mon_presentes) == 1
+    moneda_unica = _mon_presentes[0] if una_sola_moneda else None
+    mezcla = not una_sola_moneda
+
+    # Toggle Solarizar / Moneda original. El widget se dibuja más abajo (junto al
+    # orden por fecha); su valor se lee aquí vía session_state. Con mezcla de
+    # monedas se fuerza soles (no hay saldo único posible). Por defecto: original.
+    _ver_soles = bool(st.session_state.get("ver_soles_tog", False))
+    solarizar = _ver_soles or mezcla
+    if solarizar:
+        val_col = "_neto_soles"
+        sim_saldo = "S/"
+    else:
+        val_col = "Monto Neto"           # moneda original (con signo)
+        sim_saldo = simbolo_de(moneda_unica)
+    hay_usd = mezcla or (moneda_view == "USD")
+
     df["Saldo Cierre"] = df[val_col].cumsum()
 
     if "desc" not in st.session_state:
@@ -639,10 +656,9 @@ if vista == "Movimientos":
     else:
         por_mon = pd.Series(dtype=float)
     monedas_sel = list(por_mon.index)
-    # Se muestra el desglose si hay más de una moneda, o si la única no es PEN
-    # (cuando todo es soles el "original" coincide con el neto en soles).
-    mostrar_desglose = (len(monedas_sel) > 1) or \
-        (len(monedas_sel) == 1 and monedas_sel[0] != "PEN")
+    # El desglose por moneda solo tiene sentido cuando se mezclan monedas (ahí el
+    # saldo está solarizado). Con una sola moneda el saldo ya está en su moneda.
+    mostrar_desglose = mezcla and len(monedas_sel) > 1
 
     etiqueta_saldo = "Neto (filtrado)" if subset_filter else "Saldo acumulado"
 
@@ -675,12 +691,20 @@ if vista == "Movimientos":
             f'<div class="kpi-doble">{"".join(chips)}</div></div>',
             unsafe_allow_html=True,
         )
-        nota_mon = ("El saldo y el neto de arriba están en soles (cada movimiento "
+        nota_mon = ("Hay varias monedas: el saldo está en soles (cada movimiento "
                     "convertido con su T/C); el desglose muestra cada moneda en su "
                     "valor original y no son sumables entre sí")
         if not HAY_SOLES_COL:
             nota_mon += " — ⚠️ falta la columna 'Monto PEN', el neto en soles se sumó sin convertir"
         st.caption("ℹ️ " + nota_mon + ".")
+    elif una_sola_moneda and moneda_unica != "PEN":
+        if solarizar:
+            st.caption(f"ℹ️ Solarizado: tu cuenta en {nombre_moneda(moneda_unica)} "
+                       f"convertida a soles con su T/C.")
+        else:
+            st.caption(f"ℹ️ Saldo y montos en {nombre_moneda(moneda_unica)} "
+                       f"({simbolo_de(moneda_unica)}), su moneda original — para "
+                       f"cuadrar con tu estado de cuenta.")
 
     r1, r2 = st.columns([5, 1.5])
     with r1:
@@ -693,6 +717,19 @@ if vista == "Movimientos":
         flecha = "↓" if st.session_state.desc else "↑"
         if st.button(f"{flecha} Fecha", use_container_width=True):
             st.session_state.desc = not st.session_state.desc
+
+    # Toggle Solarizar / Moneda original, justo debajo del orden por fecha.
+    # Con mezcla de monedas se deshabilita (forzado a soles). Al cambiarlo,
+    # Streamlit re-ejecuta y el valor se lee arriba (session_state).
+    st.toggle(
+        "Ver en soles (solarizar)" if not mezcla
+        else "Ver en soles (varias monedas → obligatorio)",
+        key="ver_soles_tog",
+        disabled=mezcla,
+        help="Apagado: cada cuenta en su moneda original (para cuadrar con el "
+             "banco). Encendido: todo convertido a soles con su T/C. Con varias "
+             "monedas a la vez solo se puede en soles.",
+    )
 
     descendente = st.session_state.desc
     df = df.sort_values(
@@ -710,12 +747,13 @@ if vista == "Movimientos":
         if f != fecha_actual:
             html.append(f'<div class="mov-fecha">{f}</div>')
             fecha_actual = f
-        # El detalle de cada transacción se muestra SIEMPRE en soles.
-        _val = r["_neto_soles"]
+        # Detalle: moneda original si es una sola moneda y no se solariza; en
+        # soles si se solariza o hay mezcla (con etiqueta de la moneda origen).
+        _val = r[val_col]
         signo = "pos" if _val >= 0 else "neg"
-        monto = f"{'+' if _val >= 0 else '-'}S/ {fmt(abs(_val))}"
+        monto = f"{'+' if _val >= 0 else '-'}{sim_saldo} {fmt(abs(_val))}"
         _mc = r.get("_moneda_code", "PEN")
-        tag_mon = f" · {_mc}" if _mc != "PEN" else ""
+        tag_mon = f" · {_mc}" if (solarizar and _mc != "PEN") else ""
         extra = (f" · {r['Cuenta Nombre']}" if varias_ctas else "") + tag_mon
         saldo_html = (f'<span class="mov-saldo">Saldo: {sim_saldo} '
                       f'{fmt(r["Saldo Cierre"])}</span>')
