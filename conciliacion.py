@@ -249,8 +249,13 @@ def conciliar(df_eecc, df_app, dias_tolerancia=5):
                  (a['cuenta_app'] == r['cuenta_app']) &
                  ((a['monto'] - r['monto_match']).abs() < 0.01)]
         if not cand.empty:
-            cand = cand.assign(dd=(cand['f'] - r['f']).abs())
-            cand = cand[cand['dd'].dt.days <= dias_tolerancia].sort_values('dd')
+            if pd.isna(r['f']):
+                # El EECC no trae fecha (p.ej. Seguro de Desgravamen): cruzar por
+                # monto + cuenta, sin exigir fecha. Se toma el registro más cercano.
+                cand = cand.sort_values('f')
+            else:
+                cand = cand.assign(dd=(cand['f'] - r['f']).abs())
+                cand = cand[cand['dd'].dt.days <= dias_tolerancia].sort_values('dd')
         if cand is not None and not cand.empty:
             m = cand.iloc[0]
             usados.add(m.name)
@@ -547,13 +552,18 @@ def render(mov, cuentas, conectar_sheets, sheet_id):
         st.info(f"Sube un PDF de {banco} para empezar.")
         return
 
-    col_a, col_b = st.columns([1, 1])
-    with col_a:
-        anio = st.number_input(
-            "Año del periodo (solo Diners)", min_value=2020, max_value=2100,
-            value=datetime.now().year, step=1,
-            help="Diners no trae el año en las fechas; BCP lo detecta solo del ciclo.")
-    with col_b:
+    if banco == "Diners":
+        col_a, col_b = st.columns([1, 1])
+        with col_a:
+            anio = st.number_input(
+                "Año del periodo", min_value=2020, max_value=2100,
+                value=datetime.now().year, step=1,
+                help="Diners no trae el año en las fechas; se usa este.")
+        with col_b:
+            dias = st.slider("Tolerancia de fechas (días)", 0, 15, 5)
+    else:
+        # BCP detecta el año solo del ciclo de facturación: no se pide.
+        anio = datetime.now().year
         dias = st.slider("Tolerancia de fechas (días)", 0, 15, 5)
 
     try:
@@ -618,7 +628,14 @@ def render(mov, cuentas, conectar_sheets, sheet_id):
         # Incluimos SALIDAS de la tarjeta (Monto Neto < 0): consumos (Egreso) y
         # transferencias de salida como "Transferir a Sueldo BCP" (parte reembolsada
         # de un consumo). Se excluyen los pagos a la tarjeta (Monto Neto > 0).
-        fechas = pd.to_datetime(eecc['fecha_consumo'], dayfirst=True, errors='coerce')
+        # La ventana se calcula SOLO con consumos del ciclo: las cuotas traen la
+        # fecha de compra original (meses atrás) y ensancharían el rango de más.
+        _ciclo = eecc[eecc['tipo'] != 'consumo_cuota']
+        fechas = pd.to_datetime(_ciclo['fecha_consumo'], dayfirst=True,
+                                errors='coerce').dropna()
+        if fechas.empty:
+            fechas = pd.to_datetime(eecc['fecha_consumo'], dayfirst=True,
+                                    errors='coerce').dropna()
         fmin, fmax = fechas.min().date(), fechas.max().date()
         td = timedelta(days=int(dias))
 
