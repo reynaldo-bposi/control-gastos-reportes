@@ -124,6 +124,7 @@ def _cuota_n(c):
 X_SPLIT_BCP = 496.0          # separa columna SOLES de DOLARES en BCP
 FECHA_TOK = re.compile(r'^(\d{2})([A-Za-z]{3})$')
 MONEY_BCP = re.compile(r'^-?[\d,]+\.\d{2}-?$')
+CUOTA_PLAN = re.compile(r'^\d{2}/\d{2}$')   # token nº de cuota, p.ej. 03/06
 TIPOS_BCP = {'CONSUMO', 'PAGOSERVIC', 'PAGO'}
 AUTO_BCP = ['SEGURO DE DESGRAVAMEN', 'COMISION ANUAL POR MEMBRESIA',
             'ENVIO FISICO', 'COMISION POR USO DE CANALES', 'INTERESES']
@@ -142,14 +143,48 @@ def _bcp_anios(pdf):
 
 def parse_bcp(pdf_source, anio=None):
     filas = []
+    en_cuotas = None  # 'Soles'/'Dolares' mientras se recorre DETALLE PLAN CUOTAS
     with pdfplumber.open(pdf_source) as pdf:
         (sm, sy), (em, ey) = _bcp_anios(pdf)
         for page in pdf.pages:
             for ws in _lineas(page):
                 toks = [w['text'] for w in ws]
                 texto = ' '.join(toks)
+                up = texto.upper()
+
+                # Sección "DETALLE PLAN CUOTAS SOLES/DOLARES": entrar / salir.
+                if 'DETALLE PLAN CUOTAS' in up:
+                    en_cuotas = 'Dolares' if ('DOLAR' in up or 'DÓLAR' in up) else 'Soles'
+                    continue
+                if en_cuotas and (up.startswith(('DESCRIPCION', 'DESCRIPCIÓN',
+                                                 'COMPRAS CUOTAS'))
+                                  or 'SUB TOTAL' in up or 'MONTO TOTAL' in up):
+                    en_cuotas = None
+
                 es_detalle = (len(toks) >= 2 and FECHA_TOK.match(toks[0])
                               and FECHA_TOK.match(toks[1]))
+
+                # Línea del plan de cuotas: 2 fechas + token nº de cuota (03/06).
+                # Columnas: fecha_proc fecha_cons DESC importe_total nro/cuota
+                #           TEA% capital interés cuota_del_mes
+                if en_cuotas and es_detalle and any(CUOTA_PLAN.match(t) for t in toks):
+                    cuota_tok = next(t for t in toks if CUOTA_PLAN.match(t))
+                    monts = [w for w in ws if MONEY_BCP.match(w['text'])]
+                    if monts:
+                        mi0 = ws.index(monts[0])
+                        importe = float(monts[0]['text'].replace(',', ''))
+                        cuota_mes = float(monts[-1]['text'].replace(',', '').replace('-', ''))
+                        desc = ' '.join(toks[2:mi0]).strip()
+                        mc = FECHA_TOK.match(toks[1])
+                        mon = MESES.get(mc.group(2).upper(), 0)
+                        y = sy if mon == sm else ey
+                        fecha = f"{int(mc.group(1)):02d}/{mon:02d}/{y}" if mon else ''
+                        filas.append(dict(
+                            fecha_consumo=fecha, fecha_proceso='', descripcion=desc,
+                            tipo='consumo_cuota', cuota=cuota_tok,
+                            importe_total=importe, monto=cuota_mes, moneda=en_cuotas))
+                    continue
+
                 if not es_detalle:
                     # Cargos automáticos del banco (bloque resumen, sin fecha)
                     if 'SUB TOTAL' in texto or 'MONTO TOTAL' in texto:
@@ -450,6 +485,53 @@ def _tabla_conciliados(conc):
     return ''.join(h)
 
 
+def _eecc_a_excel(eecc):
+    """Exporta a Excel todos los gastos del estado de cuenta (consumos,
+    cuotas y comisiones), más una hoja aparte con el detalle de cuotas para
+    poder cuadrar la deuda total. Devuelve los bytes del .xlsx."""
+    import io
+    TIPO_ES = {
+        'consumo_revolvente': 'Consumo',
+        'consumo_cuota': 'Consumo en cuotas',
+        'comision': 'Comisión / cargo',
+        'pago': 'Pago / abono',
+    }
+    e = eecc.copy()
+    e['Tipo'] = e['tipo'].map(TIPO_ES).fillna(e['tipo'])
+    base = e.rename(columns={
+        'fecha_consumo': 'Fecha consumo', 'fecha_proceso': 'Fecha proceso',
+        'descripcion': 'Descripción', 'moneda': 'Moneda', 'cuota': 'Cuota',
+        'importe_total': 'Importe total (compra)', 'monto': 'Monto facturado (mes)',
+    })
+    cols = ['Fecha consumo', 'Fecha proceso', 'Descripción', 'Tipo', 'Moneda',
+            'Cuota', 'Importe total (compra)', 'Monto facturado (mes)']
+    base = base[[c for c in cols if c in base.columns]]
+
+    gastos = base[base['Tipo'] != 'Pago / abono'].copy()
+    cuotas = base[base['Tipo'] == 'Consumo en cuotas'].copy()
+
+    # En las cuotas: nº restantes y saldo pendiente aprox (cuota × restantes).
+    # Exacto cuando la TEA es 0%; aproximado si hay interés.
+    if not cuotas.empty:
+        def _restantes(c):
+            try:
+                n, tot = str(c).split('/')
+                return max(int(tot) - int(n), 0)
+            except Exception:
+                return None
+        cuotas['Cuotas restantes'] = cuotas['Cuota'].map(_restantes)
+        cuotas['Saldo pendiente aprox'] = (
+            cuotas['Monto facturado (mes)'] * cuotas['Cuotas restantes'])
+
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine='openpyxl') as xw:
+        gastos.to_excel(xw, sheet_name='Gastos EECC', index=False)
+        if not cuotas.empty:
+            cuotas.to_excel(xw, sheet_name='Cuotas', index=False)
+    buf.seek(0)
+    return buf.getvalue()
+
+
 def render(mov, cuentas, conectar_sheets, sheet_id):
     st.markdown('<div class="titulo">Conciliación</div>', unsafe_allow_html=True)
     st.caption("Sube el estado de cuenta de tu tarjeta y crúzalo con lo registrado.")
@@ -491,6 +573,19 @@ def render(mov, cuentas, conectar_sheets, sheet_id):
     c1.markdown(_kpi("Consumos", n_cons), unsafe_allow_html=True)
     c2.markdown(_kpi("Comisiones", n_com), unsafe_allow_html=True)
     c3.markdown(_kpi("Pagos (excluidos)", n_pago, "gris"), unsafe_allow_html=True)
+
+    # Descargar a Excel todos los gastos del estado de cuenta (para cuadrar la
+    # deuda total, incluidas las cuotas), sin depender del cruce.
+    try:
+        st.download_button(
+            "📥 Descargar gastos del estado de cuenta (Excel)",
+            _eecc_a_excel(eecc),
+            file_name=f"gastos_eecc_{banco.lower()}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="dl_eecc_xlsx",
+        )
+    except Exception as e:
+        st.caption(f"⚠️ No se pudo preparar el Excel: {e}")
 
     # Mapeo columna del EECC -> cuenta del app
     st.markdown('<div class="sub">¿A qué cuenta va cada columna?</div>',
@@ -559,6 +654,101 @@ def render(mov, cuentas, conectar_sheets, sheet_id):
     k2.markdown(_kpi("Faltan en tu app", len(falta), "neg" if len(falta) else "pos"),
                 unsafe_allow_html=True)
     k3.markdown(_kpi("Solo en tu app", len(en_app), "gris"), unsafe_allow_html=True)
+
+    # ── Cuadre de saldo total: EECC vs sistema, por moneda ──
+    # EECC (lo que el banco dice que gastaste) = conciliados + faltantes.
+    # Sistema (lo que tienes registrado)        = conciliados + solo-en-app.
+    # La diferencia se explica SIEMPRE por faltantes y/o excesos.
+    def _tot_moneda(df, m):
+        if df is None or df.empty:
+            return 0.0
+        d = df.copy()
+        if 'moneda' not in d.columns:   # en_app no trae moneda: inferir por cuenta
+            d['moneda'] = d['cuenta_app'].map(
+                lambda c: 'Dolares' if c == cta_dolar else 'Soles')
+        s = pd.to_numeric(d[d['moneda'] == m]['monto'], errors='coerce').fillna(0)
+        return float(s.sum())
+
+    st.markdown('<div class="sub">⚖️ Cuadre de saldo total</div>', unsafe_allow_html=True)
+    hay_cuadre = False
+    for m, sim in (('Soles', 'S/'), ('Dolares', 'US$')):
+        eecc_tot = _tot_moneda(conc, m) + _tot_moneda(falta, m)
+        sis_tot = _tot_moneda(conc, m) + _tot_moneda(en_app, m)
+        if abs(eecc_tot) < 0.01 and abs(sis_tot) < 0.01:
+            continue
+        hay_cuadre = True
+        dif = round(sis_tot - eecc_tot, 2)
+        cA, cB, cC = st.columns(3)
+        cA.markdown(_kpi(f"Estado de cuenta ({sim})", f"{sim} {_fmt(eecc_tot)}"),
+                    unsafe_allow_html=True)
+        cB.markdown(_kpi(f"Tu sistema ({sim})", f"{sim} {_fmt(sis_tot)}"),
+                    unsafe_allow_html=True)
+        clase = "pos" if abs(dif) < 0.01 else "neg"
+        cC.markdown(_kpi("Diferencia", f"{sim} {_fmt(dif)}", clase),
+                    unsafe_allow_html=True)
+        if abs(dif) < 0.01:
+            st.caption(f"✅ {sim}: cuadra con el estado de cuenta.")
+        elif dif < 0:
+            st.caption(f"🔴 {sim}: te falta ingresar {sim} {_fmt(-dif)} al sistema "
+                       f"(ver «falta en tu app» abajo).")
+        else:
+            st.caption(f"🟡 {sim}: tu sistema tiene {sim} {_fmt(dif)} de más que el "
+                       f"estado de cuenta (ver «solo en tu app»: posible duplicado, "
+                       f"monto distinto o cuenta equivocada).")
+    if not hay_cuadre:
+        st.caption("Sin montos para cuadrar en el periodo.")
+
+    # ── Posible "mismo movimiento, monto distinto" (solo para corregir) ──
+    # Empareja un faltante del EECC con un sobrante del sistema cuando coinciden
+    # cuenta y fecha (± tolerancia) y el monto difiere poco (≤ max(S/1.00, 5%)).
+    # NO los da por cuadrados: para cerrar, los montos deben quedar EXACTOS.
+    # Los saca de las listas de faltan/sobran para no contarlos doble; el cuadre
+    # de saldo de arriba ya se calculó con los totales completos.
+    TOL_ABS, TOL_PCT = 1.00, 0.05
+    posibles, fa_drop, ea_drop = [], [], []
+    if not falta.empty and not en_app.empty:
+        ea = en_app.copy()
+        ea['_mon'] = ea['cuenta_app'].map(
+            lambda c: 'Dolares' if c == cta_dolar else 'Soles')
+        ea['_f'] = pd.to_datetime(ea['fecha'], dayfirst=True, errors='coerce')
+        fa_f = pd.to_datetime(falta['fecha'], dayfirst=True, errors='coerce')
+        usados = set()
+        for fi, fr in falta.iterrows():
+            f_monto = float(pd.to_numeric(fr['monto'], errors='coerce') or 0)
+            cand = ea[(~ea.index.isin(usados)) & (ea['cuenta_app'] == fr['cuenta_app'])]
+            mejor = None
+            for ei, er in cand.iterrows():
+                e_monto = float(pd.to_numeric(er['monto'], errors='coerce') or 0)
+                dif = abs(e_monto - f_monto)
+                if dif <= 0:
+                    continue
+                if pd.notna(fa_f[fi]) and pd.notna(er['_f']) \
+                        and abs((er['_f'] - fa_f[fi]).days) > int(dias):
+                    continue
+                tol = max(TOL_ABS, TOL_PCT * max(abs(e_monto), abs(f_monto)))
+                if dif <= tol and (mejor is None or dif < mejor[1]):
+                    mejor = (ei, dif, e_monto, str(er.get('beneficiario', '')))
+            if mejor:
+                usados.add(mejor[0])
+                fa_drop.append(fi)
+                ea_drop.append(mejor[0])
+                posibles.append(dict(
+                    Fecha=fr['fecha'], Cuenta=fr['cuenta_app'],
+                    **{'Comercio (EECC)': fr['descripcion'],
+                       'Monto EECC': f_monto,
+                       'Registro (sistema)': mejor[3],
+                       'Monto sistema': mejor[2],
+                       'Diferencia': round(mejor[2] - f_monto, 2)}))
+
+    if posibles:
+        falta = falta.drop(index=fa_drop)
+        en_app = en_app.drop(index=ea_drop)
+        st.markdown('<div class="sub">🟠 Posible monto distinto (corregir para que cierre)</div>',
+                    unsafe_allow_html=True)
+        st.dataframe(pd.DataFrame(posibles), use_container_width=True, hide_index=True)
+        st.caption("Mismo día y cuenta, monto parecido: casi seguro es la misma "
+                   "transacción con el monto mal tecleado. Corrige el monto en el "
+                   "sistema para que quede EXACTO — no cuentan como cuadradas.")
 
     # Falta en app -> lo importante
     st.markdown('<div class="sub">🔴 En el estado de cuenta, falta en tu app</div>',
