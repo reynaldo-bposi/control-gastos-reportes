@@ -141,12 +141,29 @@ def _bcp_anios(pdf):
     return (int(m1), 2000 + int(y1)), (int(m2), 2000 + int(y2))
 
 
+def _bcp_x_split(page, default=X_SPLIT_BCP):
+    """Corte x entre columna SOLES y DÓLARES, leído de los encabezados de la
+    página (robusto ante plantillas corridas). Cae al default si no los halla."""
+    xs = xd = None
+    for w in page.extract_words():
+        t = w['text']
+        if t == 'Soles' and xs is None:
+            xs = w['x1']
+        elif t in ('Dólares', 'Dolares') and xd is None:
+            xd = w['x0']
+    if xs is not None and xd is not None and xd > xs:
+        return (xs + xd) / 2.0
+    return default
+
+
 def parse_bcp(pdf_source, anio=None):
     filas = []
     en_cuotas = None  # 'Soles'/'Dolares' mientras se recorre DETALLE PLAN CUOTAS
     with pdfplumber.open(pdf_source) as pdf:
         (sm, sy), (em, ey) = _bcp_anios(pdf)
+        x_split = X_SPLIT_BCP
         for page in pdf.pages:
+            x_split = _bcp_x_split(page, x_split)   # recalibra por página
             for ws in _lineas(page):
                 toks = [w['text'] for w in ws]
                 texto = ' '.join(toks)
@@ -198,7 +215,7 @@ def parse_bcp(pdf_source, anio=None):
                                     fecha_consumo='', fecha_proceso='',
                                     descripcion=lab.title(), tipo='comision', cuota='',
                                     importe_total=val, monto=val,
-                                    moneda='Soles' if m[-1]['x1'] < X_SPLIT_BCP else 'Dolares'))
+                                    moneda='Soles' if m[-1]['x1'] < x_split else 'Dolares'))
                     continue
                 # Fila de detalle: el tipo va justo antes del monto (último token)
                 monts = [w for w in ws if MONEY_BCP.match(w['text'])]
@@ -220,7 +237,7 @@ def parse_bcp(pdf_source, anio=None):
                     fecha_consumo=fecha, fecha_proceso='', descripcion=desc,
                     tipo=('pago' if tipo_op == 'PAGO' else 'consumo_revolvente'),
                     cuota='', importe_total=val, monto=val,
-                    moneda='Soles' if mw['x1'] < X_SPLIT_BCP else 'Dolares'))
+                    moneda='Soles' if mw['x1'] < x_split else 'Dolares'))
     return pd.DataFrame(filas)
 
 
