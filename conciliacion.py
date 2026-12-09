@@ -260,9 +260,16 @@ def conciliar(df_eecc, df_app, dias_tolerancia=5):
         axis=1)
 
     # ── Pasada 1: cruce directo 1 a 1 (monto exacto + cuenta + fecha) ──
+    # Las transferencias NO se cruzan directo: en una tarjeta no hay líneas de
+    # "transferencia" (eso son pagos/abonos). Una transferencia de salida es la
+    # parte reembolsada de un consumo partido, así que se reserva para la Pasada 2.
+    # Si no se reservara, un consumo del EECC con el mismo monto que una
+    # transferencia (p.ej. S/ 20) se la "robaría" y el consumo partido no cuadraría.
+    es_tr = a['es_transfer'].astype(bool) if 'es_transfer' in a.columns \
+        else pd.Series(False, index=a.index)
     usados, conciliados, pendientes = set(), [], []
     for _, r in e.iterrows():
-        cand = a[(~a.index.isin(usados)) &
+        cand = a[(~a.index.isin(usados)) & (~es_tr) &
                  (a['cuenta_app'] == r['cuenta_app']) &
                  ((a['monto'] - r['monto_match']).abs() < 0.01)]
         if not cand.empty:
