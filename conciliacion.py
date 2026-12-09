@@ -279,13 +279,17 @@ def conciliar(df_eecc, df_app, dias_tolerancia=5):
             mask = mask & (~es_tr)
         cand = a[mask]
         if not cand.empty:
+            # Preferir SIEMPRE un registro que NO sea transferencia: así una
+            # comisión (seguro) toma su registro real y no se come la transferencia
+            # de reembolso que un consumo partido necesita en la Pasada 2.
+            cand = cand.assign(_et=es_tr.loc[cand.index].astype(int))
             if pd.isna(r['f']):
                 # El EECC no trae fecha (p.ej. Seguro de Desgravamen): cruzar por
-                # monto + cuenta, sin exigir fecha. Se toma el registro más cercano.
-                cand = cand.sort_values('f')
+                # monto + cuenta, sin exigir fecha. No-transfer primero, luego la más antigua.
+                cand = cand.sort_values(['_et', 'f'])
             else:
                 cand = cand.assign(dd=(cand['f'] - r['f']).abs())
-                cand = cand[cand['dd'].dt.days <= dias_tolerancia].sort_values('dd')
+                cand = cand[cand['dd'].dt.days <= dias_tolerancia].sort_values(['_et', 'dd'])
         if cand is not None and not cand.empty:
             m = cand.iloc[0]
             usados.add(m.name)
