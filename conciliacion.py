@@ -269,9 +269,15 @@ def conciliar(df_eecc, df_app, dias_tolerancia=5):
         else pd.Series(False, index=a.index)
     usados, conciliados, pendientes = set(), [], []
     for _, r in e.iterrows():
-        cand = a[(~a.index.isin(usados)) & (~es_tr) &
-                 (a['cuenta_app'] == r['cuenta_app']) &
-                 ((a['monto'] - r['monto_match']).abs() < 0.01)]
+        mask = ((~a.index.isin(usados)) &
+                (a['cuenta_app'] == r['cuenta_app']) &
+                ((a['monto'] - r['monto_match']).abs() < 0.01))
+        # Un CONSUMO no puede emparejar una transferencia (es la parte reembolsada
+        # de un consumo partido, reservada para la Pasada 2). Pero una COMISIÓN
+        # —p.ej. Seguro de Desgravamen— sí: a veces se registra como transferencia.
+        if r['tipo'] != 'comision':
+            mask = mask & (~es_tr)
+        cand = a[mask]
         if not cand.empty:
             if pd.isna(r['f']):
                 # El EECC no trae fecha (p.ej. Seguro de Desgravamen): cruzar por
@@ -291,40 +297,49 @@ def conciliar(df_eecc, df_app, dias_tolerancia=5):
         else:
             pendientes.append(r)
 
-    # ── Pasada 2: consumo dividido en el app (misma cuenta + fecha) ──
-    # Acepta una combinación de 2-3 registros cuya suma == línea del EECC cuando:
-    #   (a) comparten beneficiario  → compra partida en varias categorías, o
-    #   (b) incluye una transferencia de salida → consumo cuyo excedente se
-    #       transfiere a otra cuenta (ej. "Transferir a Sueldo BCP", reembolso).
+    # ── Pasada 2: consumo dividido en el app ──
+    # Combinación de 2-3 registros cuya suma == línea del EECC. Las partes de
+    # CONSUMO deben estar cerca de la fecha del EECC; una TRANSFERENCIA (reembolso)
+    # puede registrarse mucho después (cuando te devuelven el dinero), así que se
+    # busca en una ventana más amplia (VENTANA_TRANSFER_DIAS). Se exige: mismo
+    # beneficiario o que haya una transferencia, y al menos una parte que NO sea
+    # transferencia (un consumo real). Ya no se agrupa por día exacto.
+    VENTANA_TRANSFER_DIAS = 60
     falta = []
     for r in pendientes:
         libres = a[(~a.index.isin(usados)) & (a['cuenta_app'] == r['cuenta_app'])].copy()
-        libres = libres[(libres['f'] - r['f']).abs().dt.days <= dias_tolerancia]
         hallado = None
         if not libres.empty:
-            for fch, grupo in libres.groupby(libres['f'].dt.date):
-                if len(grupo) < 2:
-                    continue
-                idxs = list(grupo.index)
-                if len(idxs) > 15:
-                    idxs = idxs[:15]
+            es_t = (libres['es_transfer'].astype(bool) if 'es_transfer' in libres.columns
+                    else pd.Series(False, index=libres.index))
+            dd = (libres['f'] - r['f']).abs().dt.days
+            cerca = libres[(~es_t) & (dd <= dias_tolerancia)]          # consumos cercanos
+            transf = libres[es_t & (dd <= VENTANA_TRANSFER_DIAS)]      # transferencias (ventana amplia)
+            pool = pd.concat([cerca, transf])
+            if not pool.empty:
+                pool = pool.assign(_dd=(pool['f'] - r['f']).abs().dt.days).sort_values('_dd')
+                if len(pool) > 18:
+                    pool = pool.iloc[:18]
+                idxs = list(pool.index)
                 for k in (2, 3):
                     for combo in combinations(idxs, k):
                         sub = a.loc[list(combo)]
                         if abs(sub['monto'].sum() - r['monto_match']) >= 0.01:
                             continue
-                        mismo_benef = sub['beneficiario'].nunique() == 1
                         tiene_transfer = bool(sub['es_transfer'].any()) \
                             if 'es_transfer' in sub.columns else False
+                        todas_transfer = bool(sub['es_transfer'].all()) \
+                            if 'es_transfer' in sub.columns else False
+                        mismo_benef = sub['beneficiario'].nunique() == 1
+                        if todas_transfer:          # un split necesita un consumo real
+                            continue
                         if mismo_benef or tiene_transfer:
-                            hallado = (list(combo), fch)
+                            hallado = list(combo)
                             break
                     if hallado:
                         break
-                if hallado:
-                    break
         if hallado:
-            combo, fch = hallado
+            combo = hallado
             usados.update(combo)
             partes = [dict(
                 fecha=a.loc[i, 'fecha'],
@@ -333,13 +348,14 @@ def conciliar(df_eecc, df_app, dias_tolerancia=5):
                 monto=float(a.loc[i, 'monto']),
                 es_transfer=bool(a.loc[i, 'es_transfer']) if 'es_transfer' in a.columns else False)
                 for i in combo]
-            # nombre representativo: el del consumo real, no el de la transferencia
+            # nombre y fecha representativos: los del consumo real, no la transferencia
             no_tr = [p for p in partes if not p['es_transfer']]
             ben = no_tr[0]['beneficiario'] if no_tr else partes[0]['beneficiario']
+            fecha_rep = no_tr[0]['fecha'] if no_tr else partes[0]['fecha']
             conciliados.append(dict(
                 fecha=r['fecha_consumo'], comercio=r['descripcion'],
                 monto=r['monto_match'], cuenta_app=r['cuenta_app'],
-                registro_app=ben, fecha_app=str(fch),
+                registro_app=ben, fecha_app=str(fecha_rep),
                 match='dividido', partes=partes, moneda=r.get('moneda', 'Soles')))
         else:
             falta.append(dict(
